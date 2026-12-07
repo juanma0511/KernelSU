@@ -1,0 +1,1490 @@
+From d4e36f67fb76725ca5b28e4ce9051d492d912775 Mon Sep 17 00:00:00 2001
+From: Juan Martin <juanma0511@proton.me>
+Date: Sun, 6 Dec 2026 21:43:51 -0300
+Subject: [PATCH] patches
+
+---
+ kernel/Kbuild                    |   3 +
+ kernel/compat/defex.c            |  24 +++
+ kernel/compat/jailbreak.c        |  23 +++
+ kernel/compat/jailbreak.h        |  22 +++
+ kernel/compat/kdp.c              | 186 +++++++++++++++++++
+ kernel/compat/rkp.c              | 305 +++++++++++++++++++++++++++++++
+ kernel/core/init.c               |  11 +-
+ kernel/downstream/tiny_sulog.h   | 158 ++++++++++++++++
+ kernel/downstream/toolkit.h      | 161 ++++++++++++++++
+ kernel/feature/selinux_hide.c    |  40 +++-
+ kernel/feature/sucompat.c        |  14 +-
+ kernel/hook/arm64/patch_memory.c |   4 +
+ kernel/hook/tp_marker.c          |   3 +-
+ kernel/policy/app_profile.c      |   8 +-
+ kernel/sulog/event.c             |  10 +
+ kernel/sulog/event.h             |   2 +
+ kernel/supercall/dispatch.c      |  55 ++++++
+ kernel/supercall/supercall.c     |   2 +
+ uapi/sulog.h                     |   2 +
+ userspace/ksud/src/sulog.rs      |   2 +
+ 20 files changed, 1019 insertions(+), 16 deletions(-)
+ create mode 100644 kernel/compat/defex.c
+ create mode 100644 kernel/compat/jailbreak.c
+ create mode 100644 kernel/compat/jailbreak.h
+ create mode 100644 kernel/compat/kdp.c
+ create mode 100644 kernel/compat/rkp.c
+ create mode 100644 kernel/downstream/tiny_sulog.h
+ create mode 100644 kernel/downstream/toolkit.h
+
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 19fa2989..3bca9e8d 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -1,5 +1,7 @@
+ kernelsu-objs := core/init.o
+ 
++kernelsu-objs += compat/jailbreak.o compat/kdp.o compat/defex.o compat/rkp.o
++
+ kernelsu-objs += feature/kernel_umount.o
+ kernelsu-objs += feature/module_blacklist.o
+ kernelsu-objs += feature/sulog.o
+@@ -10,6 +12,7 @@ kernelsu-objs += hook/setuid_hook.o
+ kernelsu-objs += hook/syscall_event_bridge.o
+ kernelsu-objs += hook/syscall_hook_manager.o
+ kernelsu-objs += hook/tp_marker.o
++
+ ifeq ($(CONFIG_ARM64),y)
+ kernelsu-objs += hook/arm64/patch_memory.o
+ kernelsu-objs += hook/arm64/syscall_hook.o
+diff --git a/kernel/compat/defex.c b/kernel/compat/defex.c
+new file mode 100644
+index 00000000..90aff953
+--- /dev/null
++++ b/kernel/compat/defex.c
+@@ -0,0 +1,24 @@
++#include "compat/jailbreak.h"
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++
++static void *defex_enforce_fn;
++static int defex_allow(void)
++{
++    return 0;
++}
++
++void defex_jb_init(void)
++{
++    void *new_fn = defex_allow;
++
++    defex_enforce_fn = (void *)ksu_resolve_symbol_for_functable_hook("task_defex_enforce");
++    if (!defex_enforce_fn)
++        return;
++
++    if (ksu_rkp_branch_patch(&defex_enforce_fn, &new_fn)) {
++        pr_warn("KSU: DEFEX patch failed\n");
++        return;
++    }
++    pr_info("KSU: Samsung DEFEX detected\n");
++}
+\ No newline at end of file
+diff --git a/kernel/compat/jailbreak.c b/kernel/compat/jailbreak.c
+new file mode 100644
+index 00000000..5954aa9d
+--- /dev/null
++++ b/kernel/compat/jailbreak.c
+@@ -0,0 +1,23 @@
++#include <linux/jump_label.h>
++
++#include "compat/jailbreak.h"
++
++void kdp_jb_init(void);
++void kdp_jb_exit(void);
++void rkp_jb_init(void);
++void rkp_jb_exit(void);
++void defex_jb_init(void);
++
++int init_jailbreak(void)
++{
++    kdp_jb_init();
++    rkp_jb_init();
++    defex_jb_init();
++    return 0;
++}
++
++void exit_jailbreak(void)
++{
++    kdp_jb_exit();
++    rkp_jb_exit();
++}
+\ No newline at end of file
+diff --git a/kernel/compat/jailbreak.h b/kernel/compat/jailbreak.h
+new file mode 100644
+index 00000000..d1ac3d68
+--- /dev/null
++++ b/kernel/compat/jailbreak.h
+@@ -0,0 +1,22 @@
++#ifndef __KSU_JAILBREAK_H
++#define __KSU_JAILBREAK_H
++
++#include <linux/cred.h>
++#include <linux/jump_label.h>
++
++DECLARE_STATIC_KEY_FALSE(ksu_kdp_key);
++DECLARE_STATIC_KEY_FALSE(ksu_rkp_key);
++
++int init_jailbreak(void);
++void exit_jailbreak(void);
++
++int ksu_rkp_branch_patch(void *dst, void *src);
++void *ksu_rkp_get_stub(void *fn);
++#ifdef __aarch64__
++void ksu_rkp_branch_exit(void);
++#endif
++
++void ksu_put_cred(const struct cred *cred);
++int ksu_commit_creds(struct cred *cred);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/compat/kdp.c b/kernel/compat/kdp.c
+new file mode 100644
+index 00000000..ad43454f
+--- /dev/null
++++ b/kernel/compat/kdp.c
+@@ -0,0 +1,186 @@
++#include <linux/completion.h>
++#include <linux/cred.h>
++#include <linux/jump_label.h>
++#include <linux/pid.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/sched/user.h>
++#include <linux/user_namespace.h>
++#include <linux/version.h>
++#include <linux/workqueue.h>
++
++#include "compat/jailbreak.h"
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++
++DEFINE_STATIC_KEY_FALSE(ksu_kdp_key);
++
++typedef struct cred *(*prepare_ro_creds_t)(struct cred *, int, u64);
++typedef void (*kdp_assign_pgd_t)(struct task_struct *);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++typedef unsigned int (*kdp_usecount_sub_and_test_t)(int nr, struct cred *);
++#else
++typedef unsigned int (*kdp_usecount_dec_and_test_t)(struct cred *);
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++typedef long (*inc_rlimit_ucounts_t)(struct ucounts *ucounts, unsigned int type, long value);
++typedef bool (*dec_rlimit_ucounts_t)(struct ucounts *ucounts, unsigned int type, long value);
++#endif
++
++static prepare_ro_creds_t prepare_ro_creds_fn;
++static kdp_assign_pgd_t kdp_assign_pgd_fn;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++static kdp_usecount_sub_and_test_t kdp_usecount_sub_and_test_fn;
++#else
++static kdp_usecount_dec_and_test_t kdp_usecount_dec_and_test_fn;
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++static inc_rlimit_ucounts_t inc_rlimit_ucounts_fn;
++static dec_rlimit_ucounts_t dec_rlimit_ucounts_fn;
++#endif
++
++enum kdp_cred_cmd {
++    KDP_COPY_CREDS = 0,
++};
++
++struct kdp_commit_work {
++    struct work_struct work;
++    struct completion completion;
++    struct task_struct *target;
++    const struct cred *old_cred;
++    struct cred *rw_cred;
++    int result;
++};
++
++static void __nocfi kdp_commit_worker(struct work_struct *work)
++{
++    struct kdp_commit_work *cw = container_of(work, struct kdp_commit_work, work);
++    const struct cred *old_cred = cw->old_cred;
++    const struct cred *target_cred;
++    const struct cred *target_real_cred;
++    struct cred *ro_cred;
++    bool user_changed;
++
++    target_cred = rcu_access_pointer(cw->target->cred);
++    target_real_cred = rcu_access_pointer(cw->target->real_cred);
++    if (target_cred != old_cred || target_real_cred != old_cred) {
++        cw->result = -EBUSY;
++        goto out;
++    }
++
++    ro_cred = prepare_ro_creds_fn(cw->rw_cred, KDP_COPY_CREDS, (u64)cw->target);
++    if (!ro_cred) {
++        cw->result = -EIO;
++        goto out;
++    }
++
++    user_changed = ro_cred->user != old_cred->user;
++    if (user_changed) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++        inc_rlimit_ucounts_fn(ro_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++#else
++        atomic_inc(&ro_cred->user->processes);
++#endif
++    }
++
++    rcu_assign_pointer(cw->target->real_cred, ro_cred);
++    rcu_assign_pointer(cw->target->cred, ro_cred);
++    kdp_assign_pgd_fn(cw->target);
++
++    if (user_changed) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++        dec_rlimit_ucounts_fn(old_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++#else
++        atomic_dec(&old_cred->user->processes);
++#endif
++    }
++
++    abort_creds(cw->rw_cred);
++    cw->rw_cred = NULL;
++    ksu_put_cred(old_cred);
++    ksu_put_cred(old_cred);
++    cw->result = 0;
++
++    pr_info("KSU: KDP cred install pid=%d uid=%u euid=%u\n", task_pid_nr(cw->target), __kuid_val(ro_cred->uid),
++            __kuid_val(ro_cred->euid));
++out:
++    complete(&cw->completion);
++}
++
++void __nocfi ksu_put_cred(const struct cred *cred)
++{
++    if (static_branch_unlikely(&ksu_kdp_key)) {
++        struct cred *m = (struct cred *)cred;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++        if (m && kdp_usecount_sub_and_test_fn(1, m))
++#else
++        if (m && kdp_usecount_dec_and_test_fn(m))
++#endif
++            __put_cred(m);
++    } else {
++        put_cred(cred);
++    }
++}
++
++int ksu_commit_creds(struct cred *cred)
++{
++    struct kdp_commit_work cw;
++    bool queued;
++
++    if (!cred)
++        return -EINVAL;
++
++    if (!static_branch_unlikely(&ksu_kdp_key))
++        return commit_creds(cred);
++
++    INIT_WORK(&cw.work, kdp_commit_worker);
++    init_completion(&cw.completion);
++    cw.target = current;
++    cw.old_cred = current_real_cred();
++    cw.rw_cred = cred;
++    cw.result = -EIO;
++
++    get_task_struct(cw.target);
++    queued = schedule_work(&cw.work);
++    if (!queued) {
++        put_task_struct(cw.target);
++        return -EBUSY;
++    }
++
++    wait_for_completion(&cw.completion);
++    put_task_struct(cw.target);
++    return cw.result;
++}
++
++void kdp_jb_init(void)
++{
++    prepare_ro_creds_fn = (prepare_ro_creds_t)ksu_resolve_symbol_for_functable_hook("prepare_ro_creds");
++    kdp_assign_pgd_fn = (kdp_assign_pgd_t)ksu_resolve_symbol_for_functable_hook("kdp_assign_pgd");
++    if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn)
++        return;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++    kdp_usecount_sub_and_test_fn =
++        (kdp_usecount_sub_and_test_t)ksu_resolve_symbol_for_functable_hook("kdp_usecount_sub_and_test");
++    if (!kdp_usecount_sub_and_test_fn)
++        return;
++#else
++    kdp_usecount_dec_and_test_fn =
++        (kdp_usecount_dec_and_test_t)ksu_resolve_symbol_for_functable_hook("kdp_usecount_dec_and_test");
++    if (!kdp_usecount_dec_and_test_fn)
++        return;
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++    inc_rlimit_ucounts_fn = (inc_rlimit_ucounts_t)ksu_resolve_symbol_for_functable_hook("inc_rlimit_ucounts");
++    dec_rlimit_ucounts_fn = (dec_rlimit_ucounts_t)ksu_resolve_symbol_for_functable_hook("dec_rlimit_ucounts");
++    if (!inc_rlimit_ucounts_fn || !dec_rlimit_ucounts_fn)
++        return;
++#endif
++    static_branch_enable(&ksu_kdp_key);
++    pr_info("KSU: Samsung KDP detected\n");
++}
++
++void kdp_jb_exit(void)
++{
++    static_branch_disable(&ksu_kdp_key);
++}
+\ No newline at end of file
+diff --git a/kernel/compat/rkp.c b/kernel/compat/rkp.c
+new file mode 100644
+index 00000000..7af6e7b7
+--- /dev/null
++++ b/kernel/compat/rkp.c
+@@ -0,0 +1,305 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/jump_label.h>
++
++#include "compat/jailbreak.h"
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++
++DEFINE_STATIC_KEY_FALSE(ksu_rkp_key);
++
++void rkp_jb_init(void)
++{
++    if (find_kernel_symbol_exact("rkp_started")) {
++        static_branch_enable(&ksu_rkp_key);
++        pr_info("Samsung RKP detected\n");
++    }
++}
++
++#ifdef __aarch64__
++
++#include <linux/moduleloader.h>
++#include <linux/mutex.h>
++#include <linux/version.h>
++#include <linux/vmalloc.h>
++#include <linux/set_memory.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
++#include <linux/execmem.h>
++#define ksu_exec_alloc(sz) execmem_alloc(EXECMEM_MODULE_TEXT, (sz))
++#define ksu_exec_free(p) execmem_free(p)
++#else
++#define ksu_exec_alloc(sz) module_alloc(sz)
++#define ksu_exec_free(p) vfree(p)
++#endif
++#include "hook/patch_memory.h"
++
++struct ksu_branch_site {
++    void *fn_addr;
++    u32 insn_at_patch; /* insn at fn+preamble_skip*4, overwritten with B new_fn */
++    u32 insn_at_fn0; /* insn at fn+0 when replaced with BTI C; 0 if not replaced */
++    int stub_idx;
++    int preamble_skip;
++};
++
++#define KSU_MAX_BRANCH_SITES 16
++/*
++ * Stub layout (16 bytes, callable entry at stub+4):
++ *   [kcfi_hash][landing_pad][insn_at_patch][B fn+resume]
++ *   landing_pad = insn_at_fn0 (PAC insn, signs LR) when PAC was replaced,
++ *                 BTI C otherwise (valid BLR target; NOP when BTI not enforced).
++ */
++#define KSU_STUB_SIZE 16
++
++static struct ksu_branch_site ksu_sites[KSU_MAX_BRANCH_SITES];
++static int ksu_site_count;
++static DEFINE_MUTEX(ksu_site_lock);
++static void *ksu_stub_page;
++static int ksu_stub_next;
++
++static u32 ksu_encode_b(void *from, void *to)
++{
++    s64 imm26 = ((s64)(unsigned long)to - (s64)(unsigned long)from) >> 2;
++
++    if (imm26 < -(1 << 25) || imm26 > (1 << 25) - 1)
++        return 0;
++    return 0x14000000u | (u32)(imm26 & 0x3FFFFFFu);
++}
++
++/* PACIASP/PACIBSP sign LR in place.  If left at fn+0 before branching to a new
++ * function that also has PACXSP, LR gets double-signed and AUTXSP at the new
++ * function's epilogue fails with an FPAC fatal exception. */
++static bool ksu_insn_is_pac_signing(u32 insn)
++{
++    return insn == 0xD503233F || insn == 0xD503237F;
++}
++
++static bool ksu_insn_is_bti_landing_pad(u32 insn)
++{
++    /* BTI variants: bits[31:8]=0xD50324, bit5=0 (op2 even), bits[4:0]=0x1F */
++    return (insn & 0xFFFFFF3F) == 0xD503241F || ksu_insn_is_pac_signing(insn);
++}
++
++static bool ksu_insn_is_pc_relative(u32 insn)
++{
++    return ((insn & 0x1F000000u) == 0x10000000u) || /* ADR/ADRP */
++           ((insn & 0x3B000000u) == 0x18000000u) || /* LDR literal */
++           ((insn & 0x7C000000u) == 0x14000000u) || /* B / BL */
++           ((insn & 0xFE000000u) == 0x54000000u) || /* B.cond / BC.cond */
++           ((insn & 0x7E000000u) == 0x34000000u) || /* CBZ / CBNZ */
++           ((insn & 0x7E000000u) == 0x36000000u); /* TBZ / TBNZ */
++}
++
++static struct ksu_branch_site *ksu_find_site(void *fn)
++{
++    int i;
++
++    for (i = 0; i < ksu_site_count; i++)
++        if (ksu_sites[i].fn_addr == fn)
++            return &ksu_sites[i];
++    return NULL;
++}
++
++int ksu_rkp_branch_patch(void *dst, void *src)
++{
++    void *current_fn, *new_fn;
++    struct ksu_branch_site *site;
++    u32 insn_at_patch, branch_b;
++    int ret, stub_idx;
++    void *stub;
++    u32 stub_insns[2];
++
++    current_fn = *(void **)dst;
++    new_fn = *(void **)src;
++
++    mutex_lock(&ksu_site_lock);
++
++    site = ksu_find_site(current_fn);
++    if (site) {
++        /* Restore branch site: displaced instruction first, then fn+0 if replaced. */
++        void *restore_addr = (u8 *)current_fn + site->preamble_skip * 4;        
++        insn_at_patch = site->insn_at_patch;
++        ret = aarch64_insn_patch_text(&restore_addr, &insn_at_patch, 1);
++        if (ret) {
++            mutex_unlock(&ksu_site_lock);
++            pr_err("ksu: branch site restore failed at %pS: %d\n", current_fn, ret);
++            return ret;
++        }
++        if (site->insn_at_fn0) {
++            u32 insn_fn0 = site->insn_at_fn0;
++            ret = aarch64_insn_patch_text(&current_fn, &insn_fn0, 1);
++            if (ret) {
++                mutex_unlock(&ksu_site_lock);
++                pr_err("ksu: branch site fn+0 restore failed at %pS: %d\n", current_fn, ret);
++                return ret;
++            }
++        }                
++        *site = ksu_sites[--ksu_site_count];
++        pr_info("ksu: branch site removed at %pS\n", current_fn);
++        if (new_fn == current_fn) {
++            mutex_unlock(&ksu_site_lock);
++            return 0;
++        }
++    }
++
++    if (current_fn == new_fn) {
++        mutex_unlock(&ksu_site_lock);
++        return 0;
++    }
++
++    if (ksu_site_count >= KSU_MAX_BRANCH_SITES) {
++        mutex_unlock(&ksu_site_lock);
++        pr_err("ksu: branch site table full\n");
++        return -ENOMEM;
++    }
++
++    if (!ksu_stub_page) {
++        ksu_stub_page = ksu_exec_alloc(PAGE_SIZE);
++        if (!ksu_stub_page) {
++            mutex_unlock(&ksu_site_lock);
++            return -ENOMEM;
++        }
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++        set_memory_rox((unsigned long)ksu_stub_page, 1);
++#else
++        set_memory_ro((unsigned long)ksu_stub_page, 1);
++        set_memory_x((unsigned long)ksu_stub_page, 1);
++#endif
++    }
++
++    if (ksu_stub_next >= (int)(PAGE_SIZE / KSU_STUB_SIZE)) {
++        mutex_unlock(&ksu_site_lock);
++        pr_err("ksu: stub page full\n");
++        return -ENOMEM;
++    }
++
++    u32 fn0_insn = *(u32 *)current_fn;
++    insn_at_patch = fn0_insn;
++    /* Advance past BTI/PAC preamble instructions (up to 2) so we don't
++     * clobber the BTI landing pad at fn+0.  Indirect calls via the syscall
++     * table use BLR; without a valid landing pad at fn+0 the CPU would raise
++     * an EL1 BTI violation. */
++    int preamble_skip = 0;
++    while (preamble_skip < 2 && ksu_insn_is_bti_landing_pad(insn_at_patch)) {
++        preamble_skip++;
++        insn_at_patch = *(u32 *)((u8 *)current_fn + preamble_skip * 4);
++    }
++    void *patch_addr = (u8 *)current_fn + preamble_skip * 4;
++    void *stub_resume = (u8 *)current_fn + (preamble_skip + 1) * 4;
++
++    if (ksu_insn_is_pc_relative(insn_at_patch)) {
++        mutex_unlock(&ksu_site_lock);
++        pr_err("ksu: %pS: insn at +%d is PC-relative, cannot install\n", current_fn, preamble_skip * 4);
++        return -EINVAL;
++    }
++
++    /* PACIASP/PACIBSP at fn+0 cannot simply be left in place: it would sign LR
++     * before the branch to new_fn, and if new_fn also has PACXSP at its entry,
++     * LR gets double-signed and AUTXSP at new_fn's epilogue fails (FPAC panic).
++     * Replace fn+0 with BTI C so the BTI landing pad is preserved without signing. */
++    u32 insn_at_fn0 = 0;
++    if (preamble_skip > 0 && ksu_insn_is_pac_signing(fn0_insn))
++        insn_at_fn0 = fn0_insn;
++
++    branch_b = ksu_encode_b(patch_addr, new_fn);
++    if (!branch_b) {
++        mutex_unlock(&ksu_site_lock);
++        pr_err("ksu: %pS: branch to %pS out of ±128MB range\n", patch_addr, new_fn);
++        return -ERANGE;
++    }
++
++    stub_idx = ksu_stub_next++;
++    stub = ksu_stub_page + stub_idx * KSU_STUB_SIZE;
++
++    u32 stub_landing_pad = insn_at_fn0 ? insn_at_fn0 : 0xD503245F;
++    u32 b_resume = ksu_encode_b(stub + 12, stub_resume);
++    if (!b_resume) {
++        ksu_stub_next--;
++        mutex_unlock(&ksu_site_lock);
++        pr_err("ksu: stub → %pS resume branch out of range\n", current_fn);
++        return -ERANGE;
++    }
++
++    /* Stub page is RO+X; write each word via fixmap (same path as kprobes).
++     * KCFI hash is copied from current_fn-4 so indirect callers pass the check.
++     * Stub is not yet reachable, so these writes don't need to be atomic with
++     * the live-function patch below. */
++    aarch64_insn_write((u8 *)stub + 0, *(u32 *)((u8 *)current_fn - 4));
++    aarch64_insn_write((u8 *)stub + 4, stub_landing_pad);
++    aarch64_insn_write((u8 *)stub + 8, insn_at_patch);
++    aarch64_insn_write((u8 *)stub + 12, b_resume);
++
++    /* Commit fn+0 (BTI C, replacing PAC sign) and fn+preamble_skip (B new_fn)
++     * in a single stop_machine so no CPU ever sees a partial state. */
++    if (insn_at_fn0) {
++        u32 bti_c = 0xD503245F;
++        void *addrs[2] = { current_fn, patch_addr };
++        u32 insns[2] = { bti_c, branch_b };
++        ret = aarch64_insn_patch_text(addrs, insns, 2);
++    } else {
++        ret = aarch64_insn_patch_text(&patch_addr, &branch_b, 1);
++    }
++    if (ret) {
++        ksu_stub_next--;
++        mutex_unlock(&ksu_site_lock);
++        return ret;
++    }
++
++    ksu_sites[ksu_site_count++] = (struct ksu_branch_site){
++        .fn_addr = current_fn,
++        .insn_at_patch = insn_at_patch,
++        .insn_at_fn0 = insn_at_fn0,
++        .stub_idx = stub_idx,
++        .preamble_skip = preamble_skip,        
++    };
++    pr_info("ksu: branch site installed: %pS → %pS (stub[%d])\n", current_fn, new_fn, stub_idx);
++
++    mutex_unlock(&ksu_site_lock);
++    return 0;
++}
++
++void ksu_rkp_branch_exit(void)
++{
++    if (ksu_stub_page) {
++        set_memory_nx((unsigned long)ksu_stub_page, 1);
++        ksu_exec_free(ksu_stub_page);
++        ksu_stub_page = NULL;
++        ksu_stub_next = 0;
++    }
++}
++
++void *ksu_rkp_get_stub(void *fn)
++{
++    struct ksu_branch_site *site;
++    void *result = NULL;
++
++    mutex_lock(&ksu_site_lock);
++    site = ksu_find_site(fn);
++    if (site && ksu_stub_page)
++        result = ksu_stub_page + site->stub_idx * KSU_STUB_SIZE + 4;
++    mutex_unlock(&ksu_site_lock);
++    return result;
++}
++
++void rkp_jb_exit(void)
++{
++    ksu_rkp_branch_exit();
++    static_branch_disable(&ksu_rkp_key);
++}
++
++#else /* !__aarch64__ */
++
++void rkp_jb_exit(void)
++{
++    static_branch_disable(&ksu_rkp_key);
++}
++
++int ksu_rkp_branch_patch(void *dst, void *src)
++{
++    return -ENOSYS;
++}
++void *ksu_rkp_get_stub(void *fn)
++{
++    return NULL;
++}
++
++#endif /* __aarch64__ */
+\ No newline at end of file
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 7c4daa98..90cfed15 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -30,6 +30,9 @@
+ #include "feature/shell_su_adb_only.h"
+ #include "infra/symbol_resolver.h"
+ #include "preinit/preinit.h"
++#include "compat/jailbreak.h"
++#include "downstream/tiny_sulog.h"
++#include "downstream/toolkit.h"
+ 
+ #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+ #include <asm/cpufeature.h>
+@@ -132,14 +135,15 @@ int __init kernelsu_init(void)
+         pr_alert("shell is allowed at init!");
+     }
+ 
++ksu_init_symbol_resolver();
++    init_jailbreak();
++
+     ksu_cred = prepare_creds();
+     if (!ksu_cred) {
+         pr_err("prepare cred failed!\n");
+         return -ENOSYS;
+     }
+ 
+-    pr_info("initializing symbol resolver\n");
+-    ksu_init_symbol_resolver();
+ 
+     ret = ksu_selinux_inode_init();
+     if (ret) {
+@@ -247,7 +251,8 @@ void __exit kernelsu_exit(void)
+     ksu_feature_exit();
+     ksu_module_blacklist_exit();
+ 
+-    put_cred(ksu_cred);
++    exit_jailbreak();
++    ksu_put_cred(ksu_cred);
+ }
+ 
+ #if NEED_OWN_STACKPROTECTOR
+diff --git a/kernel/downstream/tiny_sulog.h b/kernel/downstream/tiny_sulog.h
+new file mode 100644
+index 00000000..b301fbd4
+--- /dev/null
++++ b/kernel/downstream/tiny_sulog.h
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2026 \xx
++ *
++ * This file is a downstream extension and NOT affiliated, endorsed by,
++ * or maintained by the official KernelSU developers.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ */
++
++#ifndef __KSU_H_TINY_SULOG
++#define __KSU_H_TINY_SULOG
++
++// fast, lockless, partially inconsistent, half assed event-ringbuffer for su_compat
++// more than good enough w/ all teh atomic drama happening
++
++// 8 bytes
++struct sulog_entry {
++	uint32_t s_time;	// uptime in seconds
++	uint32_t data;		// uint8_t[0,1,2] = uid, basically uint24_t, uint8_t[3] = symbol
++} __attribute__((aligned(8)));
++
++#define SULOG_ENTRY_MAX 250
++#define SULOG_BUFSIZ SULOG_ENTRY_MAX * (sizeof (struct sulog_entry))
++
++static void *sulog_buf_ptr = nullptr;
++static uint32_t sulog_index_next = 0;
++
++static void tiny_sulog_init_heap()
++{
++	sulog_buf_ptr = kzalloc(SULOG_BUFSIZ, GFP_KERNEL);
++	if (!sulog_buf_ptr)
++		return;
++	
++	pr_info("tiny_sulog: allocated %lu bytes on 0x%lx \n", SULOG_BUFSIZ, (uintptr_t)sulog_buf_ptr);
++}
++
++/**
++ *
++ *  boottime_s_get, get kernel uptime in seconds
++ *
++ * - handles sub 4.10 compat
++ * - we do this forced pointer cast to cut down on compat, pre 4.10, ktime is a union
++ *
++ * - bs handling 64-bit division on 32-bit (do_div)
++ * - remainder = do_div(dividend, divisor); dividend will hold the quotient 
++ * - for 64-bit we can straight up just use divide
++ *
++ */
++static inline uint32_t boottime_s_get()
++{
++	ktime_t boottime_kt = ktime_get_boottime();
++
++#ifdef CONFIG_64BIT 
++	uint64_t boottime_s = *(uint64_t *)&boottime_kt / 1000000000;
++#else
++	uint64_t boottime_s = *(uint64_t *)&boottime_kt;
++	do_div(boottime_s, 1000000000);
++#endif
++
++	return (uint32_t)boottime_s;
++}
++
++/**
++ * NOTE: C11 atomics
++ *
++ *	__ATOMIC_RELAXED non-barrier'd atomic op
++ *	__ATOMIC_RELEASE writer publish, barrier'd
++ *	__ATOMIC_ACQUIRE reader consume, barrier'd
++ *	__ATOMIC_SEQ_CST sequential consitency, full barrier, atomic op
++ *
++ */
++static noinline void write_sulog(uint8_t sym)
++{
++	if (unlikely(!sulog_buf_ptr))
++		return;
++
++	struct sulog_entry entry;
++
++	// WARNING!!! this is LE only!
++	entry.s_time = boottime_s_get();
++	entry.data = (uint32_t)current_uid().val;
++	*((char *)&entry.data + 3) = sym;
++
++	// reserve slot
++	uint32_t slot = __atomic_load_n(&sulog_index_next, __ATOMIC_RELAXED);
++	uint32_t next_slot;
++
++retry:
++	if (slot + 1 >= SULOG_ENTRY_MAX)
++		next_slot = 0;
++	else
++		next_slot = slot + 1;
++
++	// if sulog_index_next == slot, set sulog_index_next = next_slot (increment) then ret true
++	// if it isn't, ret false and we just update &slot, it should be equal on the next loop
++	bool success = __atomic_compare_exchange(&sulog_index_next, &slot, &next_slot,
++							true,			// weak seems fine
++							__ATOMIC_RELEASE,	// writer publish + barrier
++							__ATOMIC_RELAXED);
++	if (!success)
++		goto retry; // another cpu overwrote slot, try grab another again
++
++	// 64-bit is also atomic on armv7 via ldrexd + strexd, https://godbolt.org/z/7Tqnrcceq
++	__atomic_store((uint64_t *)sulog_buf_ptr + slot, (uint64_t *)&entry, __ATOMIC_RELEASE);
++}
++
++struct sulog_entry_rcv_ptr {
++	uint64_t index_ptr; // send index here
++	uint64_t buf_ptr; // send buf here
++	uint64_t uptime_ptr; // uptime
++};
++
++static noinline int send_sulog_dump(void __user *uptr)
++{
++	if (unlikely(!sulog_buf_ptr))
++		return 1;
++
++	struct sulog_entry_rcv_ptr sbuf = {0};
++
++	if (copy_from_user(&sbuf, uptr, sizeof(sbuf) ))
++		return 1;
++
++	if (!sbuf.index_ptr || !sbuf.buf_ptr || !sbuf.uptime_ptr )
++		return 1;
++
++	// index can be a bit late but this doesnt matter in the grand scheme of things.
++	// we'll take the discrepancy, its not as important anyway.
++	void *memory __offstack_flags(SULOG_BUFSIZ, GFP_KERNEL);
++	if (!memory)
++		return -ENOMEM;
++
++	uint32_t uptime = boottime_s_get();
++	uint32_t current_idx = __atomic_load_n(&sulog_index_next, __ATOMIC_ACQUIRE); // reader consume + barrier
++
++	uint64_t *dst_buf = (uint64_t *)memory;
++	uint64_t *src_buf = (uint64_t *)sulog_buf_ptr;
++
++	size_t i;
++	for (i = 0; i < SULOG_ENTRY_MAX; i++)
++		__atomic_load(&src_buf[i], &dst_buf[i], __ATOMIC_RELAXED);
++
++	if (copy_to_user((void __user *)(uintptr_t)sbuf.uptime_ptr, &uptime, sizeof(uptime) ))
++		return 1;
++
++	if (copy_to_user((void __user *)(uintptr_t)sbuf.index_ptr, &current_idx, sizeof(current_idx) ))
++		return 1;
++
++	if (copy_to_user((void __user *)(uintptr_t)sbuf.buf_ptr, memory, SULOG_BUFSIZ ))
++		return 1;
++
++	return 0;
++}
++
++#endif // __KSU_H_TINY_SULOG
+diff --git a/kernel/downstream/toolkit.h b/kernel/downstream/toolkit.h
+new file mode 100644
+index 00000000..06364371
+--- /dev/null
++++ b/kernel/downstream/toolkit.h
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2026 \xx
++ *
++ * This file is a downstream extension and NOT affiliated, endorsed by,
++ * or maintained by the official KernelSU developers.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ */
++#pragma once
++#ifndef __KSU_H_TOOLKIT
++#define __KSU_H_TOOLKIT
++
++// extensions
++#define CHANGE_MANAGER_UID 	10006
++#define KSU_UMOUNT_GETSIZE 	107	// get list size // shit is u8 we cant fit 10k+ on it
++#define KSU_UMOUNT_GETLIST 	108	// get list
++#define GET_SULOG_DUMP		10009	// get sulog dump, max, last 100 escalations, deprecated
++#define GET_SULOG_DUMP_V2	10010	// get sulog dump, timestamped, last 250 escalations
++#define CHANGE_KSUVER		10011	// change ksu version
++#define CHANGE_SPOOF_UNAME	10012	// spoof uname
++#define CHANGE_KSUFLAGS		10013	// change ksuflags, do the bit calc on your own, 0 + 1 + 2 + 4 + 8 blah
++
++static uint32_t ksuver_override = 0;
++static uint32_t ksuflags_override = 0;
++
++static inline int toolkit_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
++{
++	// only root is allowed for these commands
++	if (!!current_uid().val)
++		return 0;
++	
++	// extensions
++	uint64_t reply = (uint64_t)*(void **)arg;
++
++	if (magic2 == CHANGE_MANAGER_UID)
++		goto change_manager_uid;
++
++	// deprecated
++	if (magic2 == GET_SULOG_DUMP)
++		return 0;
++
++	if (magic2 == GET_SULOG_DUMP_V2)
++		goto get_sulog_dump_v2;
++
++	if (magic2 == CHANGE_KSUVER)
++		goto change_ksuver;
++
++	if (magic2 == CHANGE_SPOOF_UNAME)
++		goto change_spoof_uname;
++
++	if (magic2 == CHANGE_KSUFLAGS)
++		goto change_ksuflags;
++	
++	return 0;
++
++change_manager_uid:
++	pr_info("toolkit: ksu_set_manager_appid to: %d\n", cmd);
++	ksu_set_manager_appid(cmd);
++
++	if (cmd != ksu_get_manager_appid())
++		return 0;
++	
++	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
++
++get_sulog_dump_v2:
++	if (!!send_sulog_dump(*arg))
++		return 0;
++
++	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
++
++change_ksuver:
++	pr_info("toolkit: ksu_change_ksuver to: %d\n", cmd);
++	ksuver_override = cmd;
++
++	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
++
++// WARNING!!! triple ptr zone! ***
++// https://wiki.c2.com/?ThreeStarProgrammer
++// https://github.com/backslashxx/ksu_toolkit/pull/1
++change_spoof_uname:
++{ // scope ++
++	char release_buf[65];
++	char version_buf[65];
++	static char original_release_buf[65] = {0};
++	static char original_version_buf[65] = {0};
++
++	// basically void * void __user * void __user *arg
++	void ***ppptr = (void ***)(uintptr_t)arg;
++
++	// user pointer storage
++	// init this as zero so this works on 32-on-64 compat (LE)
++	uint64_t u_pptr = 0;
++	uint64_t u_ptr = 0;
++
++	pr_info("toolkit: ppptr: 0x%lx \n", (uintptr_t)ppptr);
++
++	// arg here is ***, dereference to pull out **
++	if (copy_from_user(&u_pptr, (void __user *)*ppptr, sizeof(u_pptr)))
++		return 0;
++
++	pr_info("toolkit: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
++
++	// now we got the __user **
++	// we cannot dereference this as this is __user
++	// we just do another copy_from_user to get it
++	if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
++		return 0;
++
++	pr_info("toolkit: u_ptr: 0x%lx \n", (uintptr_t)u_ptr);
++
++	// for release
++	if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
++		return 0;
++
++	// for version
++	if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1), sizeof(version_buf)) < 0)
++		return 0;
++
++	release_buf[sizeof(release_buf) - 1] = '\0'; 
++	version_buf[sizeof(version_buf) - 1] = '\0'; 
++
++	if (original_release_buf[0] == '\0') {
++		struct new_utsname *u_curr = utsname();
++		// we save current version as the original before modifying
++		strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
++		strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
++		pr_info("toolkit: original uname saved: %s %s\n", original_release_buf, original_version_buf);
++	}
++
++	constexpr char d[] = "default";
++	if (!memcmp_inline(release_buf, d, sizeof(d)))
++		memcpy(release_buf, original_release_buf, sizeof(release_buf));
++	if (!memcmp_inline(version_buf, d, sizeof(d)))
++		memcpy(version_buf, original_version_buf, sizeof(version_buf));
++
++	pr_info("toolkit: spoofing kernel to: %s - %s\n", release_buf, version_buf);
++
++	struct new_utsname *u = utsname();
++
++	down_write(&uts_sem);
++	strscpy(u->release, release_buf, sizeof(u->release));
++	strscpy(u->version, version_buf, sizeof(u->version));
++	up_write(&uts_sem);
++
++	// we write our confirmation on **
++	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
++	
++} // scope --
++
++change_ksuflags:
++	pr_info("toolkit: ksu_change_ksuflags to: %d\n", cmd);
++	ksuflags_override = cmd;
++
++	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
++}
++
++#endif // __KSU_H_TOOLKIT
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 9d4dd6ff..93dad1dc 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -36,6 +36,7 @@
+ #include "policy/feature.h"
+ #include "hook/lsm_hook.h"
+ #include "util.h"
++#include "compat/jailbreak.h"
+ 
+ static DEFINE_MUTEX(selinux_hide_mutex);
+ static bool ksu_selinux_hide_enabled __read_mostly = false;
+@@ -94,6 +95,7 @@ static int (*security_validate_transition_fn)(struct selinux_state *state, u32 o
+ 
+ static write_op_fn *context_write, *access_write;
+ static write_op_fn orig_context_write, orig_access_write;
++static write_op_fn callthru_context_write, callthru_access_write;
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ #define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)
+@@ -109,11 +111,11 @@ static write_op_fn orig_context_write, orig_access_write;
+ #define ksu_task_security_struct cred_security_struct
+ #endif
+ 
+-static ssize_t my_write_context(struct file *file, char *buf, size_t size)
++static ssize_t __nocfi my_write_context(struct file *file, char *buf, size_t size)
+ {
+     // apply to all app uids
+     if (likely(current_uid().val < 10000)) {
+-        return orig_context_write(file, buf, size);
++        return callthru_context_write(file, buf, size);
+     }
+     char *canon = NULL;
+     u32 sid, len;
+@@ -147,11 +149,11 @@ out:
+     return length;
+ }
+ 
+-static ssize_t my_write_access(struct file *file, char *buf, size_t size)
++static ssize_t __nocfi my_write_access(struct file *file, char *buf, size_t size)
+ {
+     // apply to all app uids
+     if (likely(current_uid().val < 10000)) {
+-        return orig_access_write(file, buf, size);
++        return callthru_access_write(file, buf, size);
+     }
+     char *scon = NULL, *tcon = NULL;
+     u32 ssid, tsid, sconlen, tconlen;
+@@ -246,6 +248,7 @@ static u32 ptrace_parent_sid(void)
+ }
+ 
+ typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);
++static setprocattr_fn callthru_setprocattr;
+ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
+ {
+     if (likely(current_uid().val < 10000)) {
+@@ -329,7 +332,7 @@ abort_change:
+     return error;
+ 
+ call_orig:
+-    return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);
++    return callthru_setprocattr(name, value, size); 
+ }
+ 
+ static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
+@@ -507,7 +510,8 @@ out:
+ 
+ typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
+-static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
++static sel_open_handle_status_fn callthru_sel_open_handle_status;
++static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *filp)
+ {
+     if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
+         void *data = fake_status;
+@@ -517,7 +521,7 @@ static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
+         }
+     }
+ 
+-    int ret = orig_sel_open_handle_status(inode, filp);
++    int ret = callthru_sel_open_handle_status(inode, filp);
+     if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status) {
+         initialize_fake_status();
+     }
+@@ -574,27 +578,38 @@ static int ksu_selinux_hide_enable()
+     orig_context_write = *context_write;
+     // Keep backup once hooks may run, including failed enable attempts
+     ksu_selinux_hide_keep_backup = true;
++    if (!static_branch_unlikely(&ksu_rkp_key))
++        callthru_context_write = orig_context_write;   
+     ret = ksu_patch_text(context_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+     if (ret) {
+         pr_err("selinux_hide: init: patch_text context_write err: %d\n", ret);
+         goto unhook;
+     }
++    if (static_branch_unlikely(&ksu_rkp_key))
++        callthru_context_write = (write_op_fn)ksu_rkp_get_stub(orig_context_write);    
+ 
+     access_write = &selinux_write_op[SEL_ACCESS];
+     pr_info("selinux_hide: access_write: 0x%lx [%pSb]\n", (unsigned long)*access_write, *access_write);
+     my = my_write_access;
+     orig_access_write = *access_write;
++    if (!static_branch_unlikely(&ksu_rkp_key))
++        callthru_access_write = orig_access_write;      
+     ret = ksu_patch_text(access_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+     if (ret) {
+         pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
+         goto unhook;
+     }
++    if (static_branch_unlikely(&ksu_rkp_key))
++        callthru_access_write = (write_op_fn)ksu_rkp_get_stub(orig_access_write);
+ 
+     ret = ksu_lsm_hook(&selinux_setprocattr_hook);
+     if (ret) {
+         pr_err("selinux_hide: init: selinux_setprocattr_hook err: %d\n", ret);
+         goto unhook;
+     }
++    callthru_setprocattr = static_branch_unlikely(&ksu_rkp_key) ?
++                               (setprocattr_fn)ksu_rkp_get_stub(selinux_setprocattr_hook.original) :
++                               (setprocattr_fn)selinux_setprocattr_hook.original;       
+ 
+     ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
+     if (ret) {
+@@ -612,11 +627,13 @@ unhook:
+ static void ksu_selinux_hide_unhook()
+ {
+     int ret;
++
+     ksu_lsm_unhook(&selinux_inode_setxattr_hook);
+     if (orig_context_write) {
+         ret =
+             ksu_patch_text(context_write, &orig_context_write, sizeof(orig_context_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
+         orig_context_write = NULL;
++        callthru_context_write = NULL;           
+         if (ret) {
+             pr_err("selinux_hide: exit: patch_text context_write err: %d\n", ret);
+         }
+@@ -624,6 +641,7 @@ static void ksu_selinux_hide_unhook()
+     if (orig_access_write) {
+         ret = ksu_patch_text(access_write, &orig_access_write, sizeof(orig_access_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
+         orig_access_write = NULL;
++        callthru_access_write = NULL;           
+         if (ret) {
+             pr_err("selinux_hide: exit: patch_text access_write err: %d\n", ret);
+         }
+@@ -632,10 +650,12 @@ static void ksu_selinux_hide_unhook()
+         ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
+                              sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
+         orig_sel_open_handle_status = NULL;
++        callthru_sel_open_handle_status = NULL;           
+         if (ret) {
+             pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
+         }
+     }
++    callthru_setprocattr = NULL;        
+     ksu_lsm_unhook(&selinux_setprocattr_hook);
+ }
+ 
+@@ -714,13 +734,17 @@ static void hook_selinux_status_open()
+         sel_open_handle_status_slot = &ops->open;
+     }
+     sel_open_handle_status_fn new_fn = my_sel_open_handle_status;
+-    orig_sel_open_handle_status = *sel_open_handle_status_slot;
++    orig_sel_open_handle_status = READ_ONCE(*sel_open_handle_status_slot);   
+     int ret = ksu_patch_text(sel_open_handle_status_slot, &new_fn, sizeof(new_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+     if (ret) {
+         pr_err("selinux_hide: init: patch_text sel_open_handle_status err: %d\n", ret);
+         sel_open_handle_status_slot = NULL;
+         orig_sel_open_handle_status = NULL;
++        return;
+     }
++    callthru_sel_open_handle_status = static_branch_unlikely(&ksu_rkp_key) ?
++                                          (sel_open_handle_status_fn)ksu_rkp_get_stub(orig_sel_open_handle_status) :
++                                          orig_sel_open_handle_status; s    
+ }
+ 
+ void __init ksu_selinux_hide_init()
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index 003f86b6..ece141d6 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -82,6 +82,7 @@ static bool is_ksud_exists()
+ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+ {
+     const char __user **filename_user, *orig_filename;
++    struct ksu_sulog_pending_event *pending = NULL;
+     long ret;
+     const struct cred *old_cred;
+ 
+@@ -96,6 +97,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
+ 
+     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
++        pending = ksu_sulog_capture_sucompat_faccessat(*filename_user, GFP_KERNEL);
+         old_cred = override_creds(ksu_cred);
+         if (is_ksud_exists()) {
+             pr_info("faccessat su->ksud!\n");
+@@ -104,6 +106,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+             ret = ksu_syscall_table[orig_nr](regs);
+             revert_creds(old_cred);
+             *filename_user = orig_filename;
++            ksu_sulog_emit_pending(pending, ret, GFP_KERNEL);
+             return ret;
+         } else {
+             revert_creds(old_cred);
+@@ -111,12 +114,15 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+     }
+ 
+ do_orig_facessat:
+-    return ksu_syscall_table[orig_nr](regs);
++    ret = ksu_syscall_table[orig_nr](regs);
++    ksu_sulog_emit_pending(pending, ret, GFP_KERNEL);
++    return ret;
+ }
+ 
+ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+ {
+     const char __user **filename_user, *orig_filename;
++    struct ksu_sulog_pending_event *pending = NULL;
+     long ret;
+     const struct cred *old_cred;
+ 
+@@ -131,6 +137,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
+ 
+     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
++        pending = ksu_sulog_capture_sucompat_newfstatat(*filename_user, GFP_KERNEL);
+         old_cred = override_creds(ksu_cred);
+         if (is_ksud_exists()) {
+             pr_info("newfstatat su->ksud!\n");
+@@ -139,6 +146,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+             ret = ksu_syscall_table[orig_nr](regs);
+             revert_creds(old_cred);
+             *filename_user = orig_filename;
++            ksu_sulog_emit_pending(pending, ret, GFP_KERNEL);
+             return ret;
+         } else {
+             revert_creds(old_cred);
+@@ -146,7 +154,9 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+     }
+ 
+ do_orig_stat:
+-    return ksu_syscall_table[orig_nr](regs);
++    ret = ksu_syscall_table[orig_nr](regs);
++    ksu_sulog_emit_pending(pending, ret, GFP_KERNEL);
++    return ret;
+ }
+ 
+ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
+diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
+index fdbb5dea..72c2e9ad 100644
+--- a/kernel/hook/arm64/patch_memory.c
++++ b/kernel/hook/arm64/patch_memory.c
+@@ -13,6 +13,7 @@
+ #include "linux/stop_machine.h"
+ #include "asm/cacheflush.h"
+ #include "asm-generic/fixmap.h"
++#include "compat/jailbreak.h"
+ 
+ // https://github.com/fuqiuluo/ovo/blob/f7da411458e87d32438dc14fce5a3313ed0c967e/ovo/mmuhack.c#L21
+ 
+@@ -176,6 +177,9 @@ static int ksu_patch_text_cb(void *arg)
+ 
+ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
+ {
++    if (static_branch_unlikely(&ksu_rkp_key) && len == sizeof(void *))
++        return ksu_rkp_branch_patch(dst, src);
++        
+     int ret;
+     struct patch_text_info info = {
+         .dst = dst,
+diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
+index 61935e3c..3b984093 100644
+--- a/kernel/hook/tp_marker.c
++++ b/kernel/hook/tp_marker.c
+@@ -8,6 +8,7 @@
+ 
+ #include "policy/allowlist.h"
+ #include "selinux/selinux.h"
++#include "compat/jailbreak.h"
+ 
+ // Tracepoint registration count management
+ // == 1: just us
+@@ -95,7 +96,7 @@ void ksu_mark_running_process_locked(void)
+         } else {
+             ksu_clear_task_tracepoint_flag(t);
+         }
+-        put_cred(cred);
++        ksu_put_cred(cred);
+     }
+     read_unlock(&tasklist_lock);
+ }
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 10d03262..6b43a04b 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -18,6 +18,7 @@
+ #include "selinux/selinux.h"
+ #include "infra/su_mount_ns.h"
+ #include "hook/tp_marker.h"
++#include "compat/jailbreak.h"
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
+@@ -202,8 +203,11 @@ int escape_with_root_profile(void)
+     setup_groups(profile, cred);
+     setup_selinux(profile->selinux_domain, cred);
+ 
+-    commit_creds(cred);
+-
++    ret = ksu_commit_creds(cred);
++    if (ret) {
++        pr_err("ksu_commit_creds failed: %d\n", ret);
++        goto out_abort_creds;
++    }
+     disable_seccomp();
+ 
+     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
+diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
+index 51d6fa84..7a373555 100644
+--- a/kernel/sulog/event.c
++++ b/kernel/sulog/event.c
+@@ -300,6 +300,16 @@ struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char __user *fi
+     return ksu_sulog_capture(KSU_SULOG_EVENT_SUCOMPAT, filename_user, argv_user, gfp);
+ }
+ 
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_faccessat(const char __user *filename_user, gfp_t gfp)
++{
++    return ksu_sulog_capture(KSU_SULOG_EVENT_SUCOMPAT_FACCESSAT, filename_user, NULL, gfp);
++}
++
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_newfstatat(const char __user *filename_user, gfp_t gfp)
++{
++    return ksu_sulog_capture(KSU_SULOG_EVENT_SUCOMPAT_NEWFSTATAT, filename_user, NULL, gfp);
++}
++
+ void ksu_sulog_emit_pending(struct ksu_sulog_pending_event *pending, int retval, gfp_t gfp)
+ {
+     struct ksu_sulog_event *event;
+diff --git a/kernel/sulog/event.h b/kernel/sulog/event.h
+index 635ec01c..beab4c89 100644
+--- a/kernel/sulog/event.h
++++ b/kernel/sulog/event.h
+@@ -16,6 +16,8 @@ struct ksu_sulog_pending_event *ksu_sulog_capture_root_execve(const char __user
+                                                               const char __user *const __user *argv_user, gfp_t gfp);
+ struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char __user *filename_user,
+                                                            const char __user *const __user *argv_user, gfp_t gfp);
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_faccessat(const char __user *filename_user, gfp_t gfp);
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_newfstatat(const char __user *filename_user, gfp_t gfp);
+ void ksu_sulog_emit_pending(struct ksu_sulog_pending_event *pending, int retval, gfp_t gfp);
+ int ksu_sulog_emit_grant_root(int retval, __u32 uid, __u32 euid, gfp_t gfp);
+ 
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 17181182..416897f7 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -70,6 +70,12 @@ static int do_get_info(void __user *arg)
+     cmd.features = KSU_FEATURE_MAX;
+     cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
+ 
++	if (ksuver_override)
++		cmd.version = ksuver_override;
++
++	if (ksuflags_override)
++		cmd.flags = ksuflags_override;   
++     
+     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+         pr_err("get_version: copy_to_user failed\n");
+         return -EFAULT;
+@@ -675,6 +681,55 @@ static int add_try_umount(void __user *arg)
+         return 0;
+     }
+ 
++		// this way userspace can deduce the memory it has to prepare.
++		case KSU_UMOUNT_GETSIZE: {
++			// check for pointer first
++			if (!cmd.arg)
++				return -EFAULT;
++		
++			size_t total_size = 0; // size of list in bytes
++
++			down_read(&mount_list_lock);
++			list_for_each_entry(entry, &mount_list, list) {
++				total_size = total_size + strlen(entry->umountable) + 1; // + 1 for \0
++			}
++			up_read(&mount_list_lock);
++
++			pr_info("cmd_add_try_umount: total_size: %zu\n", total_size);
++			
++			if (copy_to_user((size_t __user *)cmd.arg, &total_size, sizeof(total_size)))
++				return -EFAULT;
++
++			return 0;
++		}
++
++		// WARNING! this is straight up pointerwalking.
++		// this way we dont need to redefine the ioctl defs.
++		// this also avoids us needing to kmalloc
++		// userspace have to send pointer to memory (malloc/alloca) or pointer to a VLA.
++		case KSU_UMOUNT_GETLIST: {
++			if (!cmd.arg)
++				return -EFAULT;
++			
++			char *user_buf = (char *)cmd.arg;
++
++			down_read(&mount_list_lock);
++			list_for_each_entry(entry, &mount_list, list) {
++				pr_info("cmd_add_try_umount: entry: %s\n", entry->umountable);
++			
++				if (copy_to_user((char __user *)user_buf, entry->umountable, strlen(entry->umountable) + 1 )) {
++					up_read(&mount_list_lock);
++					return -EFAULT;
++				}
++				
++				// walk it! +1 for null terminator
++				user_buf = user_buf + strlen(entry->umountable) + 1;
++			}
++			up_read(&mount_list_lock);
++
++			return 0;
++		}
++
+     default: {
+         pr_err("cmd_add_try_umount: invalid operation %u\n", cmd.mode);
+         return -EINVAL;
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index 6db26495..524fac75 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -113,6 +113,8 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
+     kfree(tw);
+ }
+ 
++	toolkit_handle_sys_reboot(magic1, magic2, cmd, arg);
++
+ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
+ {
+     struct pt_regs *real_regs = PT_REAL_REGS(regs);
+diff --git a/uapi/sulog.h b/uapi/sulog.h
+index c5f14841..daa0b9f4 100644
+--- a/uapi/sulog.h
++++ b/uapi/sulog.h
+@@ -14,6 +14,8 @@ enum ksu_sulog_event_type {
+     KSU_SULOG_EVENT_ROOT_EXECVE = 1,
+     KSU_SULOG_EVENT_SUCOMPAT = 2,
+     KSU_SULOG_EVENT_IOCTL_GRANT_ROOT = 3,
++    KSU_SULOG_EVENT_SUCOMPAT_FACCESSAT = 4,
++    KSU_SULOG_EVENT_SUCOMPAT_NEWFSTATAT = 5,
+ };
+ 
+ struct ksu_sulog_event {
+diff --git a/userspace/ksud/src/sulog.rs b/userspace/ksud/src/sulog.rs
+index 88e23629..e6182189 100644
+--- a/userspace/ksud/src/sulog.rs
++++ b/userspace/ksud/src/sulog.rs
+@@ -169,6 +169,8 @@ impl SulogEvent {
+             1 => "root_execve",
+             2 => "sucompat",
+             3 => "ioctl_grant_root",
++            4 => "sucompat_faccessat",
++            5 => "sucompat_newfstatat",
+             _ => "unknown",
+         }
+     }
+-- 
+2.56.1
+
